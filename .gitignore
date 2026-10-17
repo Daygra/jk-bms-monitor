@@ -1,0 +1,4 @@
+*.exe
+*.log
+jk_raw.log
+/dist/
