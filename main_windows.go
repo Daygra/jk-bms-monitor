@@ -39,12 +39,15 @@ type Config struct {
 	NotifyFull  bool   `json:"notify_full"`
 	FullPct     int    `json:"full_pct"`
 	NotifyLost  bool   `json:"notify_lost"`
+	Lang        string `json:"lang"`        // auto / ru / en
+	AvgMinutes  int    `json:"avg_minutes"` // window for the average-load forecast
+	ChartFlip   bool   `json:"chart_flip"`  // power chart: load up, charge down
 }
 
 var (
 	cfg = Config{AutoConnect: true, KeepDays: 30,
 		NotifyLow: true, LowPct: 20, NotifyCrit: true, CritPct: 10,
-		NotifyFull: true, FullPct: 100, NotifyLost: true}
+		NotifyFull: true, FullPct: 100, NotifyLost: true, Lang: "auto", AvgMinutes: 60}
 	dataDir string
 )
 
@@ -65,6 +68,10 @@ func loadConfig() {
 	clamp(&cfg.LowPct, 1, 99, 20)
 	clamp(&cfg.CritPct, 1, 99, 10)
 	clamp(&cfg.FullPct, 10, 100, 100)
+	clamp(&cfg.AvgMinutes, 5, 24*60, 60)
+	if cfg.Lang != "ru" && cfg.Lang != "en" {
+		cfg.Lang = "auto"
+	}
 }
 
 func saveConfig() {
@@ -78,9 +85,9 @@ func osExecutable() (string, error) { return os.Executable() }
 func init() { runtime.LockOSThread() } // Win32 windows live on the main thread
 
 func main() {
-	demo := flag.Bool("demo", false, "демо без BMS")
-	debug := flag.Bool("debug", false, "писать сырые кадры в jk_raw.log")
-	address := flag.String("address", "", "MAC-адрес BMS")
+	demo := flag.Bool("demo", false, "demo without a BMS")
+	debug := flag.Bool("debug", false, "write raw frames to jk_raw.log")
+	address := flag.String("address", "", "BMS MAC address")
 	flag.Parse()
 
 	base := os.Getenv("APPDATA")

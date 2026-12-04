@@ -13,22 +13,25 @@ import (
 )
 
 const (
-	ninSelect       = 0x400
-	ninKeySelect    = 0x401
-	ninPopupOpen    = 0x406
-	ninPopupClose   = 0x407
-	ninBalloonClick = 0x405
-	wmNotifyLost    = wmApp + 3
-	wmContextMenu   = 0x007B
-	wmSetIcon       = 0x0080
-	nimSetVersion   = 4
-	wmOpenMain      = wmApp + 2
-	cmdOpen         = 1
-	cmdConnect      = 5
-	cmdDisconnect   = 6
-	cmdOpenFolder   = 7
-	cardClassName   = "JKBMSCard"
-	hiddenClassNm   = "JKBMSHidden"
+	ninSelect          = 0x400
+	ninKeySelect       = 0x401
+	ninPopupOpen       = 0x406
+	ninPopupClose      = 0x407
+	ninBalloonClick    = 0x405
+	wmNotifyLost       = wmApp + 3
+	wmContextMenu      = 0x007B
+	wmSetIcon          = 0x0080
+	nimSetVersion      = 4
+	wmOpenMain         = wmApp + 2
+	wmPowerBroadcast   = 0x0218
+	pbtResumeSuspend   = 0x7
+	pbtResumeAutomatic = 0x12
+	cmdOpen            = 1
+	cmdConnect         = 5
+	cmdDisconnect      = 6
+	cmdOpenFolder      = 7
+	cardClassName      = "JKBMSCard"
+	hiddenClassNm      = "JKBMSHidden"
 )
 
 var (
@@ -214,14 +217,14 @@ type cardLine struct {
 }
 
 // Hover card shows only the essentials, no secondary details:
-// percentage, power (colored by charge/discharge) and time left.
+// percentage, power (colored, no sign), time left now and time left at the average load.
 type card struct {
 	big        string
 	bigColor   uint32
 	line1      string
 	line1Color uint32
-	line2      string
-	warn       string
+	lines      []string
+	warn       bool // last line is a warning
 }
 
 func cardContent() card {
@@ -231,16 +234,23 @@ func cardContent() card {
 	}
 	d := s.Data
 	f := forecast(s)
-	c := card{big: fmt.Sprintf("%d%%", d.SOC), bigColor: socColor(d.SOC), warn: d.Warn}
+	c := card{big: fmt.Sprintf("%d%%", d.SOC), bigColor: socColor(d.SOC)}
 	switch f.Mode {
 	case "charge":
-		c.line1, c.line1Color = "▲ "+fmtPowerW(d.Power, d.Current), colGreen
-		c.line2 = capitalize(f.Text)
+		c.line1, c.line1Color = "▲ "+fmtPower(d), colBlue
+		c.lines = append(c.lines, f.Text)
 	case "discharge":
-		c.line1, c.line1Color = "▼ "+fmtPowerW(d.Power, d.Current), colAmber
-		c.line2 = capitalize(f.Text)
+		c.line1, c.line1Color = "▼ "+fmtPower(d), colAmber
+		c.lines = append(c.lines, f.Text)
 	default:
-		c.line1, c.line1Color = "Ожидание", colFG
+		c.line1, c.line1Color = tr("fc.idle"), colFG
+	}
+	if f.Mode != "charge" && f.AvgText != "" {
+		c.lines = append(c.lines, f.AvgText)
+	}
+	if d.Warn != "" {
+		c.lines = append(c.lines, tr(d.Warn))
+		c.warn = true
 	}
 	return c
 }
@@ -310,23 +320,17 @@ func cardSize(c card) (int32, int32) {
 	defer pReleaseDC.Call(hwndCard, hdc)
 	wBig := textWidth(hdc, c.big, fCardBig)
 	wText := textWidth(hdc, c.line1, fCardTitle)
-	if w2 := textWidth(hdc, c.line2, fCardTitle); w2 > wText {
-		wText = w2
-	}
-	w := sc(16) + wBig + sc(14) + wText + sc(18)
-	h := sc(64)
-	if c.warn != "" {
-		if ww := sc(32) + textWidth(hdc, c.warn, fCardText); ww > w {
-			w = ww
+	for _, l := range c.lines {
+		if w := textWidth(hdc, l, fCardTitle); w > wText {
+			wText = w
 		}
-		h += sc(22)
+	}
+	w := sc(16) + wBig + sc(16) + wText + sc(18)
+	h := sc(64)
+	if n := int32(len(c.lines)) + 1; n > 2 {
+		h = sc(24) + n*sc(22)
 	}
 	return w, h
-}
-
-func cardHeight() int32 {
-	_, h := cardSize(cardContent())
-	return h
 }
 
 func paintCard(hwnd uintptr) {
@@ -337,17 +341,20 @@ func paintCard(hwnd uintptr) {
 	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), cardBrush)
 	pSetBkMode.Call(hdc, 1)
 	c := cardContent()
-	x, y := sc(16), sc(12)
-	w := textOut(hdc, x, y, c.big, fCardBig, c.bigColor)
-	sx := x + w + sc(14)
-	if c.line2 == "" {
-		textOut(hdc, sx, y+sc(11), c.line1, fCardTitle, c.line1Color)
-	} else {
-		textOut(hdc, sx, y+sc(1), c.line1, fCardTitle, c.line1Color)
-		textOut(hdc, sx, y+sc(21), c.line2, fCardTitle, colFG)
-	}
-	if c.warn != "" {
-		textOut(hdc, x, sc(62), c.warn, fCardText, colRed)
+	x := sc(16)
+	n := int32(len(c.lines)) + 1
+	textH := n * sc(22)
+	_, h := cardSize(c)
+	w := textOut(hdc, x, (h-sc(46))/2, c.big, fCardBig, c.bigColor)
+	sx := x + w + sc(16)
+	y := (h - textH) / 2
+	textOut(hdc, sx, y, c.line1, fCardTitle, c.line1Color)
+	for i, l := range c.lines {
+		col := colFG
+		if i == len(c.lines)-1 && c.warn {
+			col = colRed
+		}
+		textOut(hdc, sx, y+int32(i+1)*sc(22), l, fCardTitle, col)
 	}
 	pEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
@@ -435,12 +442,16 @@ func showMenu() {
 	add := func(id int, flags uintptr, text string) {
 		pAppendMenuW.Call(m, flags, uintptr(id), uintptr(unsafe.Pointer(u16p(text))))
 	}
-	add(cmdOpen, mfString, "Открыть")
+	add(cmdOpen, mfString, tr("m.open"))
 	switch s.Phase {
 	case PhaseConnected:
-		add(cmdDisconnect, mfString, "Отключиться от BMS")
+		add(cmdDisconnect, mfString, tr("m.disconnect"))
 	case PhaseIdle:
-		add(cmdConnect, mfString, "Подключиться к BMS")
+		add(cmdConnect, mfString, tr("m.connect"))
+	case PhaseRetrying:
+		add(0, mfString|1 /*GRAYED*/, s.Status)
+		add(cmdConnect, mfString, tr("m.connect"))
+		add(cmdDisconnect, mfString, tr("m.disconnect"))
 	default:
 		add(0, mfString|1 /*GRAYED*/, s.Status)
 	}
@@ -449,10 +460,10 @@ func showMenu() {
 	if autostartEnabled() {
 		as |= mfChecked
 	}
-	add(cmdAutostart, as, "Запускать вместе с Windows")
-	add(cmdOpenFolder, mfString, "Открыть папку с историей")
+	add(cmdAutostart, as, tr("m.autostart"))
+	add(cmdOpenFolder, mfString, tr("m.folder"))
 	pAppendMenuW.Call(m, mfSeparator, 0, 0)
-	add(cmdExit, mfString, "Выход")
+	add(cmdExit, mfString, tr("m.exit"))
 	var pt point
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	pSetForegroundWindow.Call(hwndHidden)
@@ -505,7 +516,7 @@ func hiddenProc(hwnd, msg, wp, lp uintptr) uintptr {
 			showCard()
 		case ninPopupClose:
 			hideCard()
-		case ninSelect, ninKeySelect, wmLButtonUp, ninBalloonClick:
+		case ninSelect, ninKeySelect, ninBalloonClick: // not WM_LBUTTONUP: with NOTIFYICON_VERSION_4 the same click sends both
 			hideCard()
 			openMain()
 		case wmContextMenu, wmRButtonUp:
@@ -518,6 +529,11 @@ func hiddenProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case wmNotifyLost:
 		notifyLost()
 		return 0
+	case wmPowerBroadcast:
+		if wp == pbtResumeAutomatic || wp == pbtResumeSuspend {
+			requestBLE("resume")
+		}
+		return 1
 	}
 	if taskbarMsg != 0 && msg == taskbarMsg { // Explorer restarted
 		trayAdded, trayKey = false, ""

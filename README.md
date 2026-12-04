@@ -4,28 +4,34 @@
 
 A Windows app that shows the state of a battery with a **JK BMS** right in the system tray and draws history charts. It talks to the BMS over Bluetooth: no wires, no adapters, no phone app.
 
-![Main window](docs/main.png)
+![Main window](docs/en/main.png)
 
-> The app interface is in Russian.
+The interface is available in English and Russian (Settings → Language; by default it follows the Windows language).
 
 ## Features
 
-- **Tray icon** showing the charge percentage. The color follows the level: green from 50%, yellow from 20%, red below. Hovering shows the percentage, power and time left.
+- **Tray icon** showing the charge percentage. The color follows the level: green from 50%, yellow from 20%, red below. Hovering shows the percentage, the power (load or charging, no minus signs), time left at the present load and time left at the average load.
 
-  ![Hover card](docs/tray-card.png)
+  ![Hover card](docs/en/tray-card.png)
 
 - **Main window**:
-  - large charge percentage and a forecast: time left on discharge or time to full on charge;
-  - voltage, current, power, remaining Ah;
-  - every cell as a bar, with the highest and lowest highlighted and the spread in mV;
-  - charts for 1 h / 6 h / 24 h / 7 / 30 days: power, charge, voltage, cells, temperature;
-  - energy for today and the last 7 days: delivered, charged, average and peak load;
+  - large charge percentage, power and two forecasts:
+    - **Time left now** — remaining Ah from the BMS ÷ present current;
+    - **Time left on average** — remaining Ah ÷ average discharge current over a period you choose (15 min, 30 min, 1 h, 3 h or your own);
+  - voltage, current, remaining Ah;
+  - energy for today and the last 7 days: used, charged, average and peak load;
+  - charts for 1 h / 6 h / 24 h / 7 / 30 days: power, charge, voltage, cells, temperature. The power chart shows charging above zero and load below; the **⇅ Flip** button swaps them (load up, charging down) and is remembered;
+  - **drag across the chart** to see the average load for that span and how long the battery would last at it:
+
+    ![Chart selection](docs/en/select.png)
+
+  - every cell as a bar on a 3.0–4.2 V scale (NMC/Li-ion), with the highest and lowest highlighted and the spread in mV;
   - BMS state: charge/discharge switches, balancer, temperatures, cycles.
-- **Windows notifications** when the charge drops to a set level, reaches a critical level, the battery charges to a set level, or the connection is lost.
-- **No background scanning.** One connection attempt at startup and three retries if the link drops; after that the app waits for the "Connect" button.
+- **Windows notifications** when the charge drops to a set level, reaches a critical level, the battery charges to a set level, or the connection can't be restored for 5 minutes.
+- **Gentle reconnects, no constant scanning.** One attempt at startup. If the link drops: retry in 10 s, then every minute for 5 minutes, then every 15 minutes, then every 30 minutes until it connects. After the PC wakes from sleep it reconnects right away. The "Connect" button is always there.
 - **Single exe**, nothing to install.
 
-![Settings](docs/settings.png)
+![Settings](docs/en/settings.png)
 
 ## Download
 
@@ -87,13 +93,14 @@ GitHub Actions builds the exe on every push to `main` and publishes it to Releas
 | File | Contents |
 |---|---|
 | `jk.go` | JK BLE protocol: commands, frame assembly, cell data parsing |
-| `ble_windows.go` | BMS discovery, connection, retries after a drop |
-| `core.go` | shared state, runtime forecast (remaining Ah from the BMS ÷ present current) |
+| `ble_windows.go` | BMS discovery, connection, reconnect schedule |
+| `core.go` | shared state, forecasts (remaining Ah ÷ present current and ÷ average current) |
+| `i18n_windows.go` | English and Russian strings for the tray, menu and notifications |
 | `history.go` | CSV history, chart data, energy statistics |
 | `tray_windows.go` | tray icon, hover card, menu |
 | `notify_windows.go` | Windows notifications |
 | `app_windows.go` | main window (WebView2) and the page API |
-| `web/index.html` | main window UI |
+| `web/index.html` | main window UI (both languages) |
 | `win32_windows.go` | Win32 API bindings |
 
 ## License

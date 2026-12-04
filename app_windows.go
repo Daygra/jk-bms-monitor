@@ -4,6 +4,7 @@ package main
 
 import (
 	_ "embed"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,7 +16,10 @@ import (
 //go:embed web/index.html
 var indexHTML string
 
-var mainView webview2.WebView
+var (
+	mainView    webview2.WebView
+	mainOpening bool // WebView2 creation pumps messages; a second click must not create another window
+)
 
 func mainHwnd() uintptr {
 	if mainView == nil {
@@ -32,6 +36,11 @@ func openMain() {
 		mainView.Eval("window.onShown && window.onShown()")
 		return
 	}
+	if mainOpening {
+		return
+	}
+	mainOpening = true
+	defer func() { mainOpening = false }()
 	os.Setenv("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF16181D") // no white flash on open
 	// fit the window to the screen: at most 88% width and 90% height of the work area
 	wa := workArea()
@@ -50,9 +59,7 @@ func openMain() {
 		},
 	})
 	if w == nil {
-		messageBox("Не удалось открыть окно: в системе нет компонента Microsoft Edge WebView2.\n\n" +
-			"Он бесплатный и ставится за минуту — сейчас откроется страница загрузки.\n" +
-			"Иконка в трее при этом работает и без него.")
+		messageBox(tr("wv.missing"))
 		shellOpen("https://go.microsoft.com/fwlink/p/?LinkId=2124703")
 		return
 	}
@@ -127,8 +134,47 @@ func bindAPI(w webview2.WebView) {
 		saveConfig()
 		alerts.inited = false // re-arm with the new thresholds
 	})
+	w.Bind("apiSetLang", func(l string) {
+		cfg.Lang = l
+		saveConfig()
+		trayKey = "" // redraw the tray with the new language
+	})
+	w.Bind("apiSetAvgMinutes", func(m int) {
+		if m >= 5 && m <= 24*60 {
+			cfg.AvgMinutes = m
+			saveConfig()
+		}
+	})
+	w.Bind("apiSetFlip", func(on bool) { cfg.ChartFlip = on; saveConfig() })
+	// apiRangeAvg: average load over a chart selection (unix ms) and how long the battery lasts at it.
+	w.Bind("apiRangeAvg", func(fromMs, toMs float64) map[string]interface{} {
+		from, to := time.UnixMilli(int64(fromMs)), time.UnixMilli(int64(toMs))
+		var si, sp float64
+		n := 0
+		for _, r := range history.rowsSince(from) {
+			if r.T.After(to) {
+				break
+			}
+			if r.I < -idleCurrent {
+				si += -r.I
+				sp += -r.P
+				n++
+			}
+		}
+		out := map[string]interface{}{"ok": n > 0}
+		if n > 0 {
+			a, w := si/float64(n), sp/float64(n)
+			out["w"] = math.Round(w)
+			if s := snapshot(); s.Data != nil && a > 0 {
+				h := s.Data.RemainAh / a
+				out["hours"] = h
+				out["text"] = fmtHours(h)
+			}
+		}
+		return out
+	})
 	w.Bind("apiTestNotify", func() {
-		showNotification("Проверка уведомлений", "Так будут выглядеть уведомления о заряде батареи.")
+		showNotification(tr("n.test.t"), tr("n.test.b"))
 	})
 }
 
@@ -182,12 +228,18 @@ func apiState() map[string]interface{} {
 		"crc_errors": s.CRCErrors,
 		"data_dir":   dataDir,
 		"version":    appVersion,
+		"lang":       langCode(),
+		"power_text": powerText(s),
+		"next_try":   nextTry(),
 		"history_mb": history.sizeMB(),
 		"settings": map[string]interface{}{
 			"auto_connect": cfg.AutoConnect,
 			"keep_days":    cfg.KeepDays,
 			"autostart":    autostartEnabled(),
 			"address":      cfg.Address,
+			"lang":         cfg.Lang,
+			"avg_minutes":  cfg.AvgMinutes,
+			"chart_flip":   cfg.ChartFlip,
 			"notify": notifySettings{cfg.NotifyLow, cfg.LowPct, cfg.NotifyCrit, cfg.CritPct,
 				cfg.NotifyFull, cfg.FullPct, cfg.NotifyLost},
 		},
@@ -197,7 +249,23 @@ func apiState() map[string]interface{} {
 	}
 	if d := s.Data; d != nil {
 		out["data"] = apiData{d.SOC, d.Voltage, d.Current, d.Power, d.RemainAh, d.FullAh, d.Cells, d.Avg, d.Delta,
-			d.T1, d.T2, d.MosTemp, d.Balancing, d.BalCurrent, d.Cycles, d.SOH, d.ChargeOn, d.DischargeOn, d.BalanceOn, d.Warn}
+			d.T1, d.T2, d.MosTemp, d.Balancing, d.BalCurrent, d.Cycles, d.SOH, d.ChargeOn, d.DischargeOn, d.BalanceOn, tr(d.Warn)}
 	}
 	return out
+}
+
+func powerText(s Snapshot) string {
+	if s.Data == nil {
+		return ""
+	}
+	return fmtPower(s.Data)
+}
+
+func nextTry() int64 {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.NextTry.IsZero() {
+		return 0
+	}
+	return state.NextTry.UnixMilli()
 }

@@ -4,7 +4,6 @@ package main
 // Everything comes from the BMS: remaining Ah and present current. Time = remaining / current (same as the JK app).
 
 import (
-	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -38,23 +37,29 @@ type State struct {
 
 	Scanning    bool
 	ScanResults []FoundDevice
+
+	statusArgs, errArgs []interface{}
+	NextTry             time.Time // when the next reconnect attempt is due
 }
 
-var state = &State{Phase: PhaseIdle, Status: "Не подключено"}
+var state = &State{Phase: PhaseIdle, Status: "st.idle"}
 
-func setPhase(p Phase, status string) {
+// setPhase stores the status as a string key (+ args); it's translated when read.
+func setPhase(p Phase, key string, args ...interface{}) {
 	state.mu.Lock()
 	state.Phase = p
-	state.Status = status
+	state.Status = key
+	state.statusArgs = args
 	if p == PhaseConnected {
-		state.LastError = ""
+		state.LastError, state.errArgs = "", nil
 	}
 	state.mu.Unlock()
 }
 
-func setError(err string) {
+func setError(key string, args ...interface{}) {
 	state.mu.Lock()
-	state.LastError = err
+	state.LastError = key
+	state.errArgs = args
 	state.mu.Unlock()
 }
 
@@ -83,8 +88,11 @@ type Snapshot struct {
 func snapshot() Snapshot {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	s := Snapshot{Phase: state.Phase, Status: state.Status, LastError: state.LastError,
+	s := Snapshot{Phase: state.Phase, Status: tr(state.Status, state.statusArgs...),
 		Updated: state.Updated, Device: state.Device, CRCErrors: state.CRCErrors}
+	if state.LastError != "" {
+		s.LastError = tr(state.LastError, state.errArgs...)
+	}
 	if state.Data != nil {
 		c := *state.Data
 		s.Data = &c
@@ -97,62 +105,58 @@ func snapshot() Snapshot {
 
 type Forecast struct {
 	Mode  string  `json:"mode"`  // charge / discharge / idle
-	Hours float64 `json:"hours"` // hours left (0 = no forecast)
-	Text  string  `json:"text"`  // "осталось 5 ч 12 мин" / "до полного 2 ч 03 мин" (UI text)
-	Short string  `json:"short"` // "5:12"
+	Hours float64 `json:"hours"` // hours left at the present current (0 = no forecast)
+	Text  string  `json:"text"`  // "Осталось 5 ч 12 мин" / "Full in 2 h 03 min"
+
+	// average-based forecast: remaining Ah / average discharge current over the chosen window
+	AvgHours float64 `json:"avg_hours"`
+	AvgText  string  `json:"avg_text"`
+	AvgW     float64 `json:"avg_w"`   // average load, W
+	AvgMin   int     `json:"avg_min"` // window, minutes
 }
 
 const idleCurrent = 0.3 // A — below this counts as idle
 
+// avgLoad returns the average discharge current and power over the last `minutes`
+// from the 10-second history (discharge rows only). ok=false if there are less than 3 minutes of data.
+func avgLoad(minutes int) (amps, watts float64, ok bool) {
+	rows := history.rowsSince(time.Now().Add(-time.Duration(minutes) * time.Minute))
+	var si, sp float64
+	n := 0
+	for _, r := range rows {
+		if r.I < -idleCurrent {
+			si += -r.I
+			sp += -r.P
+			n++
+		}
+	}
+	if n < 18 {
+		return 0, 0, false
+	}
+	return si / float64(n), sp / float64(n), true
+}
+
 func forecast(s Snapshot) Forecast {
 	if s.Data == nil {
-		return Forecast{Mode: "idle", Text: "нет данных"}
+		return Forecast{Mode: "idle", Text: tr("fc.nodata")}
 	}
 	d := s.Data
 	i := d.Current
+	f := Forecast{Mode: "idle", Text: tr("fc.idle"), AvgMin: cfg.AvgMinutes}
 	switch {
 	case i < -idleCurrent:
-		h := d.RemainAh / -i
-		return Forecast{Mode: "discharge", Hours: h, Text: "осталось " + fmtHours(h), Short: fmtShort(h)}
+		f.Mode = "discharge"
+		f.Hours = d.RemainAh / -i
+		f.Text = tr("fc.left", fmtHours(f.Hours))
 	case i > idleCurrent:
-		need := math.Max(0, d.FullAh-d.RemainAh)
-		h := need / i
-		return Forecast{Mode: "charge", Hours: h, Text: "до полного " + fmtHours(h), Short: fmtShort(h)}
+		f.Mode = "charge"
+		f.Hours = math.Max(0, d.FullAh-d.RemainAh) / i
+		f.Text = tr("fc.full", fmtHours(f.Hours))
 	}
-	return Forecast{Mode: "idle", Text: "ожидание"}
-}
-
-func fmtHours(h float64) string {
-	if h <= 0 || math.IsInf(h, 0) || math.IsNaN(h) {
-		return "—"
+	if a, w, ok := avgLoad(cfg.AvgMinutes); ok {
+		f.AvgW = math.Round(w)
+		f.AvgHours = d.RemainAh / a
+		f.AvgText = tr("fc.avg", fmtHours(f.AvgHours))
 	}
-	if h > 99 {
-		return "больше 99 ч"
-	}
-	m := int(math.Round(h * 60))
-	if m >= 60 {
-		return fmt.Sprintf("%d ч %02d мин", m/60, m%60)
-	}
-	return fmt.Sprintf("%d мин", m)
-}
-
-func fmtShort(h float64) string {
-	if h <= 0 || math.IsInf(h, 0) || math.IsNaN(h) {
-		return ""
-	}
-	if h > 99 {
-		return ">99ч"
-	}
-	m := int(math.Round(h * 60))
-	return fmt.Sprintf("%d:%02d", m/60, m%60)
-}
-
-func fmtPowerW(p, current float64) string {
-	if math.Abs(current) <= idleCurrent {
-		return "0 Вт"
-	}
-	if p > 0 {
-		return fmt.Sprintf("+%.0f Вт", p)
-	}
-	return fmt.Sprintf("−%.0f Вт", -p)
+	return f
 }

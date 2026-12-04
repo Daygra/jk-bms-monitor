@@ -1,9 +1,11 @@
 package main
 
 // Bluetooth: connect to the BMS only on request.
-//  - one attempt at startup (if "Connect on startup" is enabled);
-//  - 3 retries when the link drops, then wait for the "Connect" button;
-//  - no endless background scanning.
+//  - one attempt at startup (if "Connect on startup" is enabled) or when "Connect" is clicked;
+//  - after the link drops: retry in 10 s, then every minute for 5 minutes,
+//    then every 15 minutes for half an hour, then every 30 minutes until it works;
+//  - after the PC wakes from sleep: try right away;
+//  - no endless background scanning in between.
 
 import (
 	"fmt"
@@ -25,10 +27,23 @@ var (
 	debugLog    *os.File
 	debugMu     sync.Mutex
 
-	bleCmd = make(chan string, 8) // "connect", "disconnect", "scan"
+	bleCmd = make(chan string, 8) // "connect", "disconnect", "scan", "resume"
 )
 
-const dropRetries = 3
+// retryDelay is the pause before reconnect attempt n (n = 0, 1, 2, ...) after the link dropped.
+func retryDelay(n int) time.Duration {
+	switch {
+	case n == 0:
+		return 10 * time.Second
+	case n <= 5:
+		return time.Minute
+	case n <= 7:
+		return 15 * time.Minute
+	}
+	return 30 * time.Minute
+}
+
+const lostNotifyAfter = 6 // attempts (10 s + 5 × 1 min) before the "connection lost" notification
 
 func requestBLE(cmd string) {
 	select {
@@ -86,7 +101,7 @@ func findBMS(adapter *bluetooth.Adapter, saved string, timeout time.Duration) (b
 		}
 	})
 	if err != nil {
-		setError("Ошибка Bluetooth: " + err.Error())
+		setError("err.bt", err.Error())
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -141,79 +156,115 @@ func bleLoop(forced string, autoconnect bool) {
 	runtime.LockOSThread()
 	adapter := bluetooth.DefaultAdapter
 	if err := adapter.Enable(); err != nil {
-		setPhase(PhaseIdle, "Bluetooth недоступен")
-		setError(err.Error())
+		setPhase(PhaseIdle, "st.nobt")
+		setError("%s", err.Error())
 		return
 	}
 	if autoconnect {
 		bleCmd <- "connect"
 	}
+	wantLink := false // true while the user expects us to be connected (cleared by "disconnect")
 	for cmd := range bleCmd {
 		switch cmd {
 		case "scan":
 			scanList(adapter)
 		case "connect":
-			connectFlow(adapter, forced)
+			wantLink = connectFlow(adapter, forced)
+		case "resume":
+			if wantLink {
+				wantLink = connectFlow(adapter, forced)
+			}
+		case "disconnect":
+			wantLink = false
 		}
 	}
 }
 
-// connectFlow: one attempt; up to 3 retries after a drop; then wait for the button.
-func connectFlow(adapter *bluetooth.Adapter, forced string) {
-	retry := 0
+// attempt finds the BMS and runs a session: "user", "dropped", "failed" or "notfound".
+func attempt(adapter *bluetooth.Adapter, forced string, first bool) string {
+	saved := forced
+	if saved == "" {
+		saved = cfg.Address
+	}
+	addr, name, ok := findBMS(adapter, saved, 15*time.Second)
+	if !ok && saved != "" && forced == "" && first {
+		addr, name, ok = findBMS(adapter, "", 10*time.Second) // maybe it's a different BMS
+	}
+	if !ok {
+		setError("err.notfound")
+		return "notfound"
+	}
+	if cfg.Address != addr.String() {
+		cfg.Address = addr.String()
+		saveConfig()
+	}
+	if name == "" {
+		name = addr.String()
+	}
+	setPhase(PhaseConnecting, "st.connecting", name)
+	return runSession(adapter, addr)
+}
+
+// connectFlow connects and keeps reconnecting after drops on the schedule above.
+// Returns true if the link should be restored after wake-up (the user didn't disconnect).
+func connectFlow(adapter *bluetooth.Adapter, forced string) bool {
+	setPhase(PhaseScanning, "st.scanning")
+	r := attempt(adapter, forced, true)
+	if r == "user" {
+		setPhase(PhaseIdle, "st.disconnected")
+		return false
+	}
+	if r != "dropped" { // first attempt failed — wait for the button
+		setPhase(PhaseIdle, "st.idle")
+		return false
+	}
+	n := 0
 	for {
-		saved := forced
-		if saved == "" {
-			saved = cfg.Address
-		}
-		if retry == 0 {
-			setPhase(PhaseScanning, "Ищу BMS…")
+		next := time.Now().Add(retryDelay(n))
+		state.mu.Lock()
+		state.NextTry = next
+		state.mu.Unlock()
+		if n == 0 {
+			setPhase(PhaseRetrying, "st.retrying")
 		} else {
-			setPhase(PhaseRetrying, fmt.Sprintf("Связь оборвалась, попытка %d из %d…", retry, dropRetries))
+			setPhase(PhaseRetrying, "st.retry", next.Format("15:04"))
 		}
-		addr, name, ok := findBMS(adapter, saved, 15*time.Second)
-		if !ok && saved != "" && forced == "" && retry == 0 {
-			addr, name, ok = findBMS(adapter, "", 10*time.Second) // maybe it's a different BMS
-		}
-		if !ok {
-			if retry == 0 || retry >= dropRetries {
-				setPhase(PhaseIdle, "Не подключено")
-				setError("BMS не найдена. Проверьте, что телефон отключён от BMS, и нажмите «Подключиться».")
-				return
+		timer := time.NewTimer(time.Until(next))
+	wait:
+		for {
+			select {
+			case <-timer.C:
+				break wait
+			case cmd := <-bleCmd:
+				switch cmd {
+				case "disconnect":
+					timer.Stop()
+					setPhase(PhaseIdle, "st.disconnected")
+					return false
+				case "connect", "resume":
+					timer.Stop()
+					break wait
+				case "scan":
+					scanList(adapter)
+				}
 			}
-			retry++
-			time.Sleep(3 * time.Second)
+		}
+		state.mu.Lock()
+		state.NextTry = time.Time{}
+		state.mu.Unlock()
+		setPhase(PhaseRetrying, "st.retrying")
+		switch attempt(adapter, forced, false) {
+		case "user":
+			setPhase(PhaseIdle, "st.disconnected")
+			return false
+		case "dropped":
+			n = 0 // was connected again, start the schedule over
 			continue
 		}
-		if cfg.Address != addr.String() {
-			cfg.Address = addr.String()
-			saveConfig()
+		n++
+		if n == lostNotifyAfter {
+			pPostMessageW.Call(hwndHidden, wmNotifyLost, 0, 0)
 		}
-		if name == "" {
-			name = addr.String()
-		}
-		setPhase(PhaseConnecting, "Подключаюсь к "+name+"…")
-		result := runSession(adapter, addr)
-		switch result {
-		case "user":
-			setPhase(PhaseIdle, "Отключено")
-			return
-		case "failed":
-			if retry == 0 || retry >= dropRetries {
-				setPhase(PhaseIdle, "Не подключено")
-				return
-			}
-			retry++
-		case "dropped":
-			if retry >= dropRetries {
-				setPhase(PhaseIdle, "Не подключено")
-				setError("Связь с BMS потеряна. Нажмите «Подключиться», когда будете рядом.")
-				pPostMessageW.Call(hwndHidden, wmNotifyLost, 0, 0)
-				return
-			}
-			retry++
-		}
-		time.Sleep(3 * time.Second)
 	}
 }
 
@@ -221,19 +272,19 @@ func connectFlow(adapter *bluetooth.Adapter, forced string) {
 func runSession(adapter *bluetooth.Adapter, addr bluetooth.Address) string {
 	dev, err := adapter.Connect(addr, bluetooth.ConnectionParams{ConnectionTimeout: bluetooth.NewDuration(20 * time.Second)})
 	if err != nil {
-		setError("Не удалось подключиться: " + err.Error())
+		setError("err.connect", err.Error())
 		return "failed"
 	}
 	defer dev.Disconnect()
 
 	svcs, err := dev.DiscoverServices([]bluetooth.UUID{serviceUUID})
 	if err != nil || len(svcs) == 0 {
-		setError("Это устройство не похоже на JK BMS (нет сервиса FFE0)")
+		setError("err.nosvc")
 		return "failed"
 	}
 	chars, err := svcs[0].DiscoverCharacteristics([]bluetooth.UUID{charUUID})
 	if err != nil || len(chars) == 0 {
-		setError("Нет характеристики FFE1")
+		setError("err.nochar")
 		return "failed"
 	}
 	ch := chars[0]
@@ -244,7 +295,7 @@ func runSession(adapter *bluetooth.Adapter, addr bluetooth.Address) string {
 		asm.feed(append([]byte{}, buf...))
 		feedMu.Unlock()
 	}); err != nil {
-		setError("Не удалось включить уведомления: " + err.Error())
+		setError("err.notify", err.Error())
 		return "failed"
 	}
 	write := func(c byte) {
@@ -252,7 +303,7 @@ func runSession(adapter *bluetooth.Adapter, addr bluetooth.Address) string {
 			ch.Write(buildCommand(c))
 		}
 	}
-	setPhase(PhaseConnected, "Подключено")
+	setPhase(PhaseConnected, "st.connected")
 	write(cmdDeviceInfo)
 	time.Sleep(600 * time.Millisecond)
 	write(cmdCellInfo)
@@ -264,8 +315,13 @@ func runSession(adapter *bluetooth.Adapter, addr bluetooth.Address) string {
 	for {
 		select {
 		case cmd := <-bleCmd:
-			if cmd == "disconnect" {
+			switch cmd {
+			case "disconnect":
 				return "user"
+			case "resume": // after sleep the link is often stale: ask for data right away
+				write(cmdCellInfo)
+				lastReq = time.Now()
+				start = time.Now().Add(-25 * time.Second) // treat as dropped if nothing comes within ~15 s
 			}
 			// ignore "connect" while connected; skip "scan" so the link isn't disturbed
 		case <-tick.C:
@@ -290,7 +346,7 @@ func runSession(adapter *bluetooth.Adapter, addr bluetooth.Address) string {
 }
 
 func demoLoop() {
-	setPhase(PhaseConnected, "ДЕМО-режим")
+	setPhase(PhaseConnected, "st.demo")
 	state.mu.Lock()
 	state.Device = &DeviceInfo{Vendor: "JK_BD6A20S8P", HW: "V11.XA", SW: "V11.48", Serial: "40329391166000"}
 	state.mu.Unlock()
@@ -298,12 +354,12 @@ func demoLoop() {
 	t0 := time.Now()
 	for {
 		phase := time.Since(t0).Seconds() / 40
-		cur := 14*math.Sin(phase) - 5 + (rand.Float64()-0.5)*2
-		soc = math.Min(100, math.Max(1, soc+cur/100/36))
-		cells := make([]float64, 16)
+		cur := 4*math.Sin(phase) - 4.5 + (rand.Float64()-0.5)*0.6
+		soc = math.Min(100, math.Max(1, soc+cur/58/36))
+		cells := make([]float64, 14)
 		sum, hi, lo, hiI, loI := 0.0, 0.0, 9.0, 0, 0
 		for i := range cells {
-			cells[i] = 3.26 + soc/1200 + (rand.Float64()-0.5)*0.01 + float64(i%3)*0.002
+			cells[i] = 3.55 + soc/160 + (rand.Float64()-0.5)*0.006 + float64(i%3)*0.002
 			sum += cells[i]
 			if cells[i] > hi {
 				hi, hiI = cells[i], i
@@ -312,9 +368,9 @@ func demoLoop() {
 				lo, loI = cells[i], i
 			}
 		}
-		d := CellData{Cells: cells, Avg: sum / 16, Delta: hi - lo, MaxIdx: hiI + 1, MinIdx: loI + 1,
-			MosTemp: 31.5 + rand.Float64(), Voltage: sum, Current: cur, Power: sum * cur, T1: 24.1, T2: 24.6,
-			SOC: int(soc), RemainAh: 2.8 * soc, FullAh: 280, Cycles: 41, SOH: 100,
+		d := CellData{Cells: cells, Avg: sum / 14, Delta: hi - lo, MaxIdx: hiI + 1, MinIdx: loI + 1,
+			MosTemp: 27.5 + rand.Float64(), Voltage: sum, Current: cur, Power: sum * cur, T1: 21.1, T2: 21.6,
+			SOC: int(soc), RemainAh: 0.58 * soc, FullAh: 58, Cycles: 41, SOH: 100,
 			ChargeOn: true, DischargeOn: true, BalanceOn: true}
 		pushData(d)
 		time.Sleep(time.Second)

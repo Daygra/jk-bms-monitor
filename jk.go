@@ -110,10 +110,10 @@ func parseCellInfo(f []byte) CellData {
 		sum += c
 	}
 	if len(cells) > 0 && math.Abs(sum-d.Voltage) > 1.5 {
-		d.Warn = "Данные не сходятся — запустите с --debug"
+		d.Warn = "warn.mismatch"
 	}
 	if d.SOC > 100 {
-		d.Warn = "Странный SOC — запустите с --debug"
+		d.Warn = "warn.soc"
 	}
 	return d
 }

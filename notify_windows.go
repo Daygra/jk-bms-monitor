@@ -7,7 +7,6 @@ package main
 // Each fires once and re-arms after the charge moves 3% back the other way.
 
 import (
-	"fmt"
 	"unsafe"
 
 	"jkbms/third/xsys/windows"
@@ -67,17 +66,16 @@ func checkAlerts() {
 	f := forecast(s)
 	left := ""
 	if f.Mode == "discharge" {
-		left = " Осталось " + fmtHours(f.Hours) + "."
+		left = tr("n.left", fmtHours(f.Hours))
 	}
 
 	// check the critical threshold first so a sharp drop doesn't send two notifications in a row
 	if cfg.NotifyCrit && alerts.critArmed && !charging && soc <= cfg.CritPct {
 		alerts.critArmed, alerts.lowArmed = false, false
-		showNotification(fmt.Sprintf("Батарея почти разряжена: %d%%", soc),
-			"Отключите лишние приборы или включите зарядку."+left)
+		showNotification(tr("n.crit.t", soc), tr("n.crit.b")+left)
 	} else if cfg.NotifyLow && alerts.lowArmed && !charging && soc <= cfg.LowPct {
 		alerts.lowArmed = false
-		showNotification(fmt.Sprintf("Заряд батареи %d%%", soc), "Заряд опустился до заданного порога."+left)
+		showNotification(tr("n.low.t", soc), tr("n.low.b")+left)
 	}
 	if soc >= cfg.LowPct+alertHyst {
 		alerts.lowArmed = true
@@ -88,11 +86,11 @@ func checkAlerts() {
 
 	if cfg.NotifyFull && alerts.fullArmed && soc >= cfg.FullPct {
 		alerts.fullArmed = false
-		title := "Батарея заряжена полностью"
+		title := tr("n.full.t")
 		if cfg.FullPct < 100 {
-			title = fmt.Sprintf("Батарея заряжена до %d%%", soc)
+			title = tr("n.fullp.t", soc)
 		}
-		showNotification(title, fmt.Sprintf("%.1f В, %.0f из %.0f А·ч.", d.Voltage, d.RemainAh, d.FullAh))
+		showNotification(title, tr("n.full.b", d.Voltage, d.RemainAh, d.FullAh))
 	}
 	if soc <= cfg.FullPct-alertHyst {
 		alerts.fullArmed = true
@@ -101,6 +99,6 @@ func checkAlerts() {
 
 func notifyLost() {
 	if cfg.NotifyLost {
-		showNotification("Нет связи с BMS", "Связь оборвалась и не восстановилась. Откройте программу и нажмите «Подключиться».")
+		showNotification(tr("n.lost.t"), tr("n.lost.b"))
 	}
 }
